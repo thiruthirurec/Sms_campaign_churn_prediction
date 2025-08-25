@@ -1,0 +1,374 @@
+SET start_date = '2025-04-01';
+SET end_date = '2025-06-30';
+SET opt_out_start_date = '2025-04-01';
+SET opt_out_end_date = '2025-06-30';
+
+CREATE OR REPLACE TABLE mkt.tm_sms_Churn_segment3_q2 AS
+--Base population of members opted in to SMS at the end of 2024
+WITH sms_opt_in_mbrs AS
+(
+    SELECT 
+        Channel_SK,
+        Member_SK,
+        Member_ID,
+        DATE(Last_OptIn_Dtm) AS Last_OptIn_Dtm,
+        DATE(Last_OptOut_Dtm) AS Last_OptOut_Dtm,
+        CASE
+            WHEN Last_OptIn_Dtm IS NOT NULL AND Last_OptOut_Dtm IS NULL THEN 'OPT_IN'
+            WHEN Last_OptIn_Dtm IS NULL AND Last_OptOut_Dtm IS NOT NULL THEN 'OPT_OUT'
+            WHEN Last_OptIn_Dtm > Last_OptOut_Dtm THEN 'OPT_IN'
+            WHEN Last_OptIn_Dtm < Last_OptOut_Dtm THEN 'OPT_OUT'
+            WHEN Last_OptIn_Dtm = Last_OptOut_Dtm THEN 'OPT_OUT'
+            ELSE 'ERROR'
+            END AS SMS_Status,
+        CASE 
+            WHEN Last_OptIn_Dtm IS NOT NULL THEN 
+                CASE
+                    WHEN Last_OptOut_Dtm IS NOT NULL AND Last_OptOut_Dtm >= Last_OptIn_Dtm 
+                        THEN DATEDIFF('MONTH', DATE(Last_OptIn_Dtm), DATE(Last_OptOut_Dtm))
+                    WHEN Last_OptOut_Dtm IS NULL
+                        THEN DATEDIFF('MONTH', DATE(Last_OptIn_Dtm), DATE($end_date)) -- Using end_date parameter
+                    ELSE NULL -- This covers cases where Last_OptOut_Dtm < Last_OptIn_Dtm
+                END
+            ELSE NULL -- No opt-in date
+        END AS Months_Between_OptIn_OptOut,
+        Distinct_Subscriber_Count_base_sub
+    FROM 
+    (
+        SELECT
+            Channel_SK,
+            Member_SK,
+            Member_ID,
+            MAX(CASE WHEN Action_Type_CD = 'OPT_IN' THEN Action_Dtm ELSE NULL END) AS Last_OptIn_Dtm,
+            MAX(CASE WHEN Action_Type_CD = 'OPT_OUT' THEN Action_Dtm ELSE NULL END) AS Last_OptOut_Dtm,
+            COUNT(DISTINCT SUBSCRIBER_ID) AS Distinct_Subscriber_Count_base_sub
+        FROM adm.d_crm_sms_sub_status
+        WHERE Member_SK > 0
+            AND Subscriber_ID != '-998'
+            AND DATE(Action_Dtm) <= $end_date
+        GROUP BY 1,2,3
+    ) a
+),
+-- New CTE to get acquisition source
+member_acquisition_source AS (
+    SELECT 
+        a.Member_ID,
+        c.Mkt_Program_Nm AS Acquisition_Source
+    FROM sms_opt_in_mbrs a
+    INNER JOIN adm.d_mbr b ON a.Member_ID = b.Member_ID
+    INNER JOIN adm.d_affiliate c ON b.Join_Affiliate_SK = c.Affiliate_SK
+),
+-- Members who received credit on opt-in date
+credit_received_on_optin AS (
+    SELECT
+        a.Member_SK,
+        1 AS Credit_Received_Fl
+    FROM adm.f_mbr_credit_ledger a
+    INNER JOIN sms_opt_in_mbrs b 
+        ON a.Member_SK = b.Member_SK 
+        AND CAST(a.Ledger_DTM AS DATE) = CAST(b.Last_OptIn_Dtm AS DATE)
+),
+latest_message AS (
+    SELECT 
+        Member_SK,
+        SMS_Message_Type_SK,
+        Sent_Dtm,
+        ROW_NUMBER() OVER (PARTITION BY Member_SK ORDER BY Sent_Dtm DESC) AS rn
+    FROM adm.f_crm_sms_job_contact
+    WHERE Member_SK > 0
+        AND Sent_Dtm <= $end_date
+),
+sms_engagement AS (
+    SELECT 
+        a.Member_SK, 
+        
+        -- Last Click Date
+        MAX(CASE WHEN a.Clicked_Cnt > 0 THEN Sent_Dt ELSE NULL END) AS Last_SMS_Click_Dt,
+
+        -- SMS Sends segmented
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 0 AND 7 THEN 1 ELSE 0 END) AS SMS_Sends_0_7,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 8 AND 30 THEN 1 ELSE 0 END) AS SMS_Sends_8_30,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 31 AND 60 THEN 1 ELSE 0 END) AS SMS_Sends_31_60,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 61 AND 180 THEN 1 ELSE 0 END) AS SMS_Sends_61_180,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) > 180 THEN 1 ELSE 0 END) AS SMS_Sends_180_plus,
+
+        -- SMS Clicks segmented
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 0 AND 7 THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks_0_7,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 8 AND 30 THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks_8_30,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 31 AND 60 THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks_31_60,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) BETWEEN 61 AND 180 THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks_61_180,
+        SUM(CASE WHEN DATEDIFF('DAY', a.Sent_Dt, $end_date) > 180 THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks_180_plus,
+
+        -- Total Clicks/Sends (for CTR)
+        SUM(CASE WHEN a.Sent_Dt BETWEEN $start_date AND $end_date THEN a.Clicked_Cnt ELSE 0 END) AS SMS_Clicks,
+        SUM(CASE WHEN a.Sent_Dt BETWEEN $start_date AND $end_date THEN 1 ELSE 0 END) AS SMS_Sends,
+
+        -- SMS CTR
+        CASE 
+            WHEN SUM(CASE WHEN a.Sent_Dt BETWEEN $start_date AND $end_date THEN 1 ELSE 0 END) > 0 THEN ROUND(
+                1.0 * SUM(CASE WHEN a.Sent_Dt BETWEEN $start_date AND $end_date THEN a.Clicked_Cnt ELSE 0 END) 
+                / SUM(CASE WHEN a.Sent_Dt BETWEEN $start_date AND $end_date THEN 1 ELSE 0 END), 
+            4)
+            ELSE NULL
+        END AS SMS_CTR,
+
+        -- Subscriber Metrics
+        COUNT(DISTINCT a.SUBSCRIBER_ID) AS Distinct_Subscriber_Count,
+        COUNT(a.SUBSCRIBER_ID) AS Total_Subscriber_Contacts,
+        COUNT(DISTINCT a.SMS_AFFILIATE_SK) AS Acq_Source_Sms,
+        MAX(lm.SMS_Message_Type_SK) AS Message_type_sms
+
+    FROM adm.f_crm_sms_job_contact a 
+    INNER JOIN adm.d_crm_sms_message_type b ON a.SMS_Message_Type_SK = b.SMS_Message_Type_SK 
+    INNER JOIN sms_opt_in_mbrs c ON a.Member_SK = c.Member_SK
+    INNER JOIN latest_message lm ON a.Member_SK = lm.Member_SK AND lm.rn = 1
+
+    WHERE a.Member_SK > 0 AND a.Sent_Dt <= $end_date
+    GROUP BY a.Member_SK
+)
+,
+email_push_sub_status_pre AS
+(
+    SELECT
+        Channel_SK,
+        Member_SK,
+        Member_ID,
+        MAX(CASE WHEN Action_Type_NM = 'EMAIL_SUB' THEN Action_Dtm ELSE NULL END) AS Last_Email_Sub_Dtm,
+        MAX(CASE WHEN Action_Type_NM = 'EMAIL_UNSUB' THEN Action_Dtm ELSE NULL END) AS Last_Email_Unsub_Dtm,
+        MAX(CASE WHEN Action_Type_NM = 'PUSH_SUB' THEN Action_Dtm ELSE NULL END) AS Last_Push_Sub_Dtm,
+        MAX(CASE WHEN Action_Type_NM = 'PUSH_UNSUB' THEN Action_Dtm ELSE NULL END) AS Last_Push_Unsub_Dtm
+    FROM adm.f_crm_sub_status
+    WHERE Member_SK > 0 
+        AND DATE(Action_Dtm) <= $end_date
+    GROUP BY 1,2,3
+),
+email_push_sub_status AS
+(
+    SELECT 
+        a.Channel_SK,
+        a.Member_Sk,
+        a.Member_ID,
+        CASE
+            WHEN Last_Email_Sub_Dtm IS NOT NULL AND Last_Email_Unsub_Dtm IS NULL THEN 'Subscribed - Email'
+            WHEN Last_Email_Sub_Dtm IS NULL AND Last_Email_Unsub_Dtm IS NOT NULL THEN 'Unsubscribed - Email'
+            WHEN Last_Email_Sub_Dtm > Last_Email_Unsub_Dtm THEN 'Subscribed - Email'
+            WHEN Last_Email_Sub_Dtm < Last_Email_Unsub_Dtm THEN 'Unsubscribed - Email'
+            WHEN Last_Email_Sub_Dtm = Last_Email_Unsub_Dtm THEN 'Unsubscribed - Email'
+            ELSE 'ERROR'
+        END AS Email_Status,
+        CASE
+            WHEN Last_Push_Sub_Dtm IS NOT NULL AND Last_Push_Unsub_Dtm IS NULL THEN 'Subscribed - Push'
+            WHEN Last_Push_Sub_Dtm IS NULL AND Last_Push_Unsub_Dtm IS NOT NULL THEN 'Unsubscribed - Push'
+            WHEN Last_Push_Sub_Dtm > Last_Push_Unsub_Dtm THEN 'Subscribed - Push'
+            WHEN Last_Push_Sub_Dtm < Last_Push_Unsub_Dtm THEN 'Unsubscribed - Push'
+            WHEN Last_Push_Sub_Dtm = Last_Push_Unsub_Dtm THEN 'Unsubscribed - Push'
+            ELSE 'ERROR'
+        END AS Push_Status
+    FROM email_push_sub_status_pre a
+    INNER JOIN sms_opt_in_mbrs b ON a.Member_SK = b.Member_SK
+),
+push_engagement AS
+(
+    SELECT
+        b.Member_SK,
+        b.Member_ID,
+        MAX(Sent_Dt) Last_Push_Dt,
+        MAX(CASE WHEN Opened_IND > 0 THEN Sent_DT ELSE NULL END) Last_Push_Open_Dt,
+        COUNT(*) Push_Cnt,
+        SUM(Opened_IND) Push_Opens
+    FROM adm.f_crm_airship_push_contact a
+    INNER JOIN sms_opt_in_mbrs b ON a.Member_SK = b.Member_SK
+    WHERE Sent_Dt BETWEEN $start_date AND $end_date
+    GROUP BY 1,2
+), 
+email_engagement AS
+(
+    SELECT 
+        a.Member_SK,
+        MAX(Sent_Dt) Last_Email_Dt,
+        MAX(CASE WHEN Clicked_IND > 0 THEN Sent_Dt ELSE NULL END) Last_Email_Click_Dt,
+        COUNT(*) Email_Sends, 
+        SUM(Delivered_IND) Email_Delivered,
+        SUM(Opened_IND) Email_Opens,
+        SUM(Clicked_IND) Email_Clicks
+    FROM adm.v_crm_email_job_contact a
+    INNER JOIN sms_opt_in_mbrs b ON a.Member_SK = b.Member_SK
+    WHERE Sent_DT BETWEEN $start_date AND $end_date
+    GROUP BY 1
+),
+onsite_activity AS
+(
+    SELECT 
+        a.MEMBER_ID, 
+        MAX(CASE WHEN Session_Cnt > 0 THEN Activity_Dt ELSE NULL END) AS Last_Visit_Dt,
+        MAX(CASE WHEN PDP_Activity_Cnt > 0 THEN Activity_Dt ELSE NULL END) AS Last_PDP_Dt,
+        MAX(CASE WHEN ATC_Activity_Cnt > 0 THEN Activity_Dt ELSE NULL END) AS Last_ATC_Dt,
+        MAX(CASE WHEN Order_Cnt > 0 THEN Activity_Dt ELSE NULL END) AS Last_Purchase_Dt
+    FROM tab.tab_mbr_activity_dly a
+    INNER JOIN sms_opt_in_mbrs b ON a.Member_ID = b.Member_ID
+    WHERE Activity_Dt BETWEEN $start_date AND $end_date
+    GROUP BY 1
+),
+rfme AS
+(
+    SELECT 
+        a.MEMBER_SK,
+        BEST_RFME_DESC
+    FROM RDS.V_DAILY_RFME a
+    INNER JOIN sms_opt_in_mbrs b ON a.Member_SK = b.Member_SK
+    WHERE $end_date BETWEEN a.START_DTM AND a.END_DTM
+    GROUP BY 1,2
+),
+january_opt_out AS
+(
+    SELECT 
+        Channel_SK,
+        Member_SK,
+        Member_ID,
+        CASE
+            WHEN Last_OptIn_Dtm IS NOT NULL AND Last_OptOut_Dtm IS NULL THEN 'OPT_IN'
+            WHEN Last_OptIn_Dtm IS NULL AND Last_OptOut_Dtm IS NOT NULL THEN 'OPT_OUT'
+            WHEN Last_OptIn_Dtm > Last_OptOut_Dtm THEN 'OPT_IN'
+            WHEN Last_OptIn_Dtm < Last_OptOut_Dtm THEN 'OPT_OUT'
+            WHEN Last_OptIn_Dtm = Last_OptOut_Dtm THEN 'OPT_OUT'
+            ELSE 'ERROR'
+            END AS SMS_Status
+    FROM 
+    (
+        SELECT
+            a.Channel_SK,
+            b.Member_SK,
+            a.Member_ID,
+            MAX(opt_in_action_dtm) AS Last_OptIn_Dtm,
+            MAX(opt_out_action_dtm) AS Last_OptOut_Dtm
+            FROM mkt.d_crm_sms_sub_status_trueup_sc_dynamic a
+            INNER JOIN sms_opt_in_mbrs b ON a.Member_id = b.Member_id
+            WHERE a.Member_id > 0
+                //AND Subscriber_ID != '-998'
+                AND DATE(opt_out_action_dtm) BETWEEN '2025-04-01' AND '2025-06-30'
+            GROUP BY 1,2,3
+    ) a
+    WHERE SMS_Status = 'OPT_OUT'
+),
+-- Add member details from d_mbr
+member_details AS (
+    SELECT 
+        Member_ID,
+        LAST_ORDER_DT,
+        DATEDIFF('MONTH', LAST_ORDER_DT, $end_date) AS Months_Since_Last_Order
+    FROM adm.d_mbr
+)
+SELECT
+    a.Channel_SK,
+    a.Member_SK,
+    a.Member_ID,
+    i.SMS_Status,
+    a.Distinct_Subscriber_Count_base_sub,
+    a.Months_Between_OptIn_OptOut,
+    mas.Acquisition_Source,
+    b.Buyer_Segment_CD,
+    DATEDIFF('DAY', b.Last_Login_Dt, $end_date) AS Last_Login_Days,
+    DATEDIFF('DAY', b.Last_Email_Opened_Dt, $end_date) AS Last_Email_Opened_Days,
+    DATEDIFF('DAY', b.Last_Email_Clicked_Dt, $end_date) AS Last_Email_Clicked_Days,
+    CASE WHEN b.Shipping_Pgm_End_Dt > $end_date THEN 1 ELSE 0 END AS Loyalty_Flag,
+    DATEDIFF('DAY', c.Last_SMS_Click_Dt, $end_date) AS Last_SMS_Click_Days,
+    md.LAST_ORDER_DT,
+    md.Months_Since_Last_Order,
+    c.SMS_Clicks,
+    c.SMS_Sends,
+    c.SMS_CTR,
+    c.SMS_Sends_0_7,
+    c.SMS_Sends_8_30,
+    c.SMS_Sends_31_60,
+    c.SMS_Sends_61_180,
+    c.SMS_Sends_180_plus,
+    c.SMS_Clicks_0_7,
+    c.SMS_Clicks_8_30,
+    c.SMS_Clicks_31_60,
+    c.SMS_Clicks_61_180,
+    c.SMS_Clicks_180_plus,
+    c.Distinct_Subscriber_Count,
+    c.Total_Subscriber_Contacts,
+    c.Acq_Source_Sms,
+    c.Message_type_sms,
+    d.Email_Status,
+    d.Push_Status,
+    DATEDIFF('DAY', e.Last_Push_Dt, $end_date) AS Last_Push_Days,
+    DATEDIFF('DAY', e.Last_Push_Open_Dt, $end_date) AS Last_Push_Open_Days,
+    e.Push_Cnt,
+    e.Push_Opens,
+    DATEDIFF('DAY', f.Last_Email_Dt, $end_date) AS Last_Email_Days,
+    DATEDIFF('DAY', f.Last_Email_Click_Dt, $end_date) AS Last_Email_Click_Days,
+    f.Email_Sends,
+    f.Email_Delivered,
+    f.Email_Opens,
+    f.Email_Clicks,
+    DATEDIFF('DAY', g.Last_Visit_Dt, $end_date) AS Last_Visit_Days,
+    DATEDIFF('DAY', g.Last_PDP_Dt, $end_date) AS Last_PDP_Days,
+    DATEDIFF('DAY', g.Last_ATC_Dt, $end_date) AS Last_ATC_Days,
+    DATEDIFF('DAY', g.Last_Purchase_Dt, $end_date) AS Last_Purchase_Days,
+    h.Best_RFME_Desc,
+    MAX(CASE WHEN i.Member_SK IS NOT NULL THEN 1 ELSE 0 END) AS January_Opt_Out_Fl,
+    MAX(CASE WHEN cro.Member_SK IS NOT NULL THEN 1 ELSE 0 END) AS Credit_Received_On_OptIn_Fl
+FROM sms_opt_in_mbrs a
+INNER JOIN adm.a_mbr_stats_wkly b ON $end_date BETWEEN FW_Start_Dt AND FW_End_Dt AND a.Member_SK = b.Member_SK
+LEFT JOIN member_acquisition_source mas ON a.Member_ID = mas.Member_ID
+LEFT JOIN member_details md ON a.Member_ID = md.Member_ID
+LEFT JOIN sms_engagement c ON a.Member_SK = c.Member_SK
+LEFT JOIN email_push_sub_status d ON a.Member_SK = d.Member_SK
+LEFT JOIN push_engagement e ON a.Member_SK = e.Member_SK
+LEFT JOIN email_engagement f ON a.Member_SK = f.Member_SK
+LEFT JOIN onsite_activity g ON a.Member_ID = g.Member_ID
+LEFT JOIN rfme h ON a.Member_SK = h.Member_SK
+LEFT JOIN january_opt_out i ON a.Member_SK = i.Member_SK
+LEFT JOIN credit_received_on_optin cro ON a.Member_SK = cro.Member_SK
+GROUP BY 
+    a.Channel_SK,
+    a.Member_SK,
+    a.Member_ID,
+    i.SMS_Status,
+    a.Distinct_Subscriber_Count_base_sub,
+    a.Months_Between_OptIn_OptOut,
+    mas.Acquisition_Source,
+    b.Buyer_Segment_CD,
+    b.Last_Login_Dt,
+    b.Last_Email_Opened_Dt,
+    b.Last_Email_Clicked_Dt,
+    b.Shipping_Pgm_End_Dt,
+    md.LAST_ORDER_DT,
+    md.Months_Since_Last_Order,
+    c.Last_SMS_Click_Dt,
+    c.SMS_Clicks,
+    c.SMS_Sends,
+    c.SMS_CTR,
+    c.SMS_Sends_0_7,
+    c.SMS_Sends_8_30,
+    c.SMS_Sends_31_60,
+    c.SMS_Sends_61_180,
+    c.SMS_Sends_180_plus,
+    c.SMS_Clicks_0_7,
+    c.SMS_Clicks_8_30,
+    c.SMS_Clicks_31_60,
+    c.SMS_Clicks_61_180,
+    c.SMS_Clicks_180_plus,
+    c.Distinct_Subscriber_Count,
+    c.Total_Subscriber_Contacts,
+    c.Acq_Source_Sms,
+    c.Message_type_sms,
+    d.Email_Status,
+    d.Push_Status,
+    e.Last_Push_Dt,
+    e.Last_Push_Open_Dt,
+    e.Push_Cnt,
+    e.Push_Opens,
+    f.Last_Email_Dt,
+    f.Last_Email_Click_Dt,
+    f.Email_Sends,
+    f.Email_Delivered,
+    f.Email_Opens,
+    f.Email_Clicks,
+    g.Last_Visit_Dt,
+    g.Last_PDP_Dt,
+    g.Last_ATC_Dt,
+    g.Last_Purchase_Dt,
+    h.Best_RFME_Desc;
